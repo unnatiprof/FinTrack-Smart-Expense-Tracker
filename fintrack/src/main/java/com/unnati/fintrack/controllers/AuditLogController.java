@@ -15,8 +15,11 @@ import org.springframework.web.bind.annotation.RestController;
 import com.unnati.fintrack.entity.AuditLog;
 import com.unnati.fintrack.services.AuditLogService;
 
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
+
 @RestController
 @RequestMapping("/api/audit-logs")
+@SecurityRequirement(name = "bearerAuth")
 public class AuditLogController {
 
     private final AuditLogService auditLogService;

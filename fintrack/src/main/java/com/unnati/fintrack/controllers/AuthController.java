@@ -14,9 +14,11 @@ import com.unnati.fintrack.dto.response.LoginResponse;
 import com.unnati.fintrack.services.AuthService;
 
 import jakarta.validation.Valid;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 
 @RestController
 @RequestMapping("/api/auth")
+@SecurityRequirement(name = "bearerAuth")
 @Validated
 public class AuthController {
 

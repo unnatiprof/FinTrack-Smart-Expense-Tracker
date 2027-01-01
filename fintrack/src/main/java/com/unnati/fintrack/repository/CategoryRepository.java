@@ -10,10 +10,8 @@ import com.unnati.fintrack.entity.Category;
 import com.unnati.fintrack.enums.CategoryStatus;
 import com.unnati.fintrack.enums.CategoryType;
 
-public interface CategoryRepository
-        extends JpaRepository<Category, Long> {
+public interface CategoryRepository extends JpaRepository<Category, Long> {
 
-    // Existing category filters
     List<Category> findByCategory(CategoryType category);
 
     List<Category> findByStatus(CategoryStatus status);
@@ -22,23 +20,46 @@ public interface CategoryRepository
 
     List<Category> findByNameContainingIgnoreCase(String keyword);
 
-    // User-owned categories
     List<Category> findByUser_Email(String email);
 
-    Optional<Category> findByIdAndUser_Email(
-            Long id, String email);
+    Optional<Category> findByIdAndUser_Email(Long id, String email);
 
-    // Global categories
     List<Category> findByUserIsNull();
 
     Optional<Category> findByIdAndUserIsNull(Long id);
 
-    // Global + current user's categories
     List<Category> findByUser_EmailOrUserIsNull(String email);
 
-    // Duplicate checks
+    List<Category> findByUser_EmailAndSourceCategoryId(
+            String email,
+            Long sourceCategoryId
+    );
+
+    // Check duplicates only among ACTIVE categories.
+    boolean existsByNameIgnoreCaseAndUser_EmailAndStatus(
+            String name,
+            String email,
+            CategoryStatus status
+    );
+
+    // Exclude the category being edited.
+    boolean existsByNameIgnoreCaseAndUser_EmailAndIdNotAndStatus(
+            String name,
+            String email,
+            Long id,
+            CategoryStatus status
+    );
+
     boolean existsByNameIgnoreCaseAndUser_Email(
-            String name, String email);
+            String name,
+            String email
+    );
 
     boolean existsByNameIgnoreCase(String name);
+
+    boolean existsByNameIgnoreCaseAndUser_EmailAndIdNot(
+            String name,
+            String email,
+            Long id
+    );
 }

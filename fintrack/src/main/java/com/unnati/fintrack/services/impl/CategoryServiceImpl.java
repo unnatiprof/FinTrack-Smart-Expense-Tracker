@@ -1,7 +1,6 @@
 
 package com.unnati.fintrack.services.impl;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -43,47 +42,39 @@ public class CategoryServiceImpl implements CategoryService {
         this.budgetRepository = budgetRepository;
     }
 
-    // Get authenticated user's email.
     private String getCurrentUserEmail() {
-
         Authentication authentication =
                 SecurityContextHolder.getContext().getAuthentication();
 
         if (authentication == null
                 || !authentication.isAuthenticated()
                 || "anonymousUser".equals(authentication.getPrincipal())) {
-
             throw new AccessDeniedException("User not authenticated");
         }
 
         return authentication.getName();
     }
 
-    // Get current user.
     private User getCurrentUser(String email) {
-
         return userService.findByEmail(email)
                 .orElseThrow(() ->
                         new ResourceNotFoundException("User not found"));
     }
 
-    // Validate category name.
     private void validateName(String name) {
-
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException(
                     "Category name is required");
         }
     }
 
-    /*
-     * Duplicate validation:
-     * Only ACTIVE categories belonging to the current user
-     * are considered duplicates.
-     *
-     * INACTIVE categories can have their names reused.
-     */
-    private void validateDuplicateName(
+    private Category findOwnedCategory(Long id, String email) {
+        return categoryRepository.findByIdAndUser_Email(id, email)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException("Category not found"));
+    }
+
+    private void validateActiveDuplicate(
             String name,
             String email,
             Long excludedId) {
@@ -91,23 +82,18 @@ public class CategoryServiceImpl implements CategoryService {
         boolean duplicate;
 
         if (excludedId == null) {
-
             duplicate = categoryRepository
                     .existsByNameIgnoreCaseAndUser_EmailAndStatus(
                             name.trim(),
                             email,
-                            CategoryStatus.ACTIVE
-                    );
-
+                            CategoryStatus.ACTIVE);
         } else {
-
             duplicate = categoryRepository
                     .existsByNameIgnoreCaseAndUser_EmailAndIdNotAndStatus(
                             name.trim(),
                             email,
                             excludedId,
-                            CategoryStatus.ACTIVE
-                    );
+                            CategoryStatus.ACTIVE);
         }
 
         if (duplicate) {
@@ -116,10 +102,8 @@ public class CategoryServiceImpl implements CategoryService {
         }
     }
 
-    // GET ALL
-    // Return active user-owned categories and active global categories.
-    // Hide global categories when the user has a personal copy,
-    // including an inactive copy.
+    // GET ALL: Return active global and active user categories.
+    // Only active personal copies hide their corresponding global category.
     @Override
     @Transactional(readOnly = true)
     public List<Category> findAll() {
@@ -129,43 +113,45 @@ public class CategoryServiceImpl implements CategoryService {
         List<Category> all =
                 categoryRepository.findByUser_EmailOrUserIsNull(email);
 
-        Set<Long> copiedSourceIds = all.stream()
+        Set<Long> activeCopiedSourceIds = all.stream()
                 .filter(category -> category.getUser() != null)
+                .filter(category ->
+                        category.getStatus() == CategoryStatus.ACTIVE)
                 .map(Category::getSourceCategoryId)
                 .filter(id -> id != null)
-                .collect(Collectors.toCollection(HashSet::new));
+                .collect(Collectors.toSet());
 
         return all.stream()
                 .filter(category ->
                         category.getStatus() == CategoryStatus.ACTIVE)
                 .filter(category ->
                         category.getUser() != null
-                        || !copiedSourceIds.contains(category.getId()))
+                        || !activeCopiedSourceIds.contains(category.getId()))
                 .collect(Collectors.toList());
     }
 
-    // GET BY ID
-    // Allow access to own categories and global categories.
+    // GET BY ID: Only active owned or global categories.
     @Override
     @Transactional(readOnly = true)
     public Category findById(Long id) {
 
         String email = getCurrentUserEmail();
 
-        return categoryRepository.findByIdAndUser_Email(id, email)
+        Category category = categoryRepository.findByIdAndUser_Email(id, email)
                 .or(() -> categoryRepository.findByIdAndUserIsNull(id))
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Category not found"));
+
+        if (category.getStatus() != CategoryStatus.ACTIVE) {
+            throw new ResourceNotFoundException("Category not found");
+        }
+
+        return category;
     }
 
-    // CREATE CATEGORY
+    // CREATE: Reuse an inactive category record with the same name.
     @Override
     public Category save(Category category) {
-
-        if (category == null) {
-            throw new IllegalArgumentException(
-                    "Category data is required");
-        }
 
         String email = getCurrentUserEmail();
         User user = getCurrentUser(email);
@@ -174,96 +160,96 @@ public class CategoryServiceImpl implements CategoryService {
 
         String name = category.getName().trim();
 
-        // Only ACTIVE categories block reuse of a name.
-        validateDuplicateName(name, email, null);
+        validateActiveDuplicate(name, email, null);
 
-        category.setId(null);
-        category.setName(name);
-        category.setUser(user);
-        category.setSourceCategoryId(null);
-        category.setStatus(CategoryStatus.ACTIVE);
+        // Reactivate an inactive category instead of creating duplicates.
+        List<Category> existingCategories =
+                categoryRepository.findByUser_Email(email);
 
-        return categoryRepository.save(category);
+        Category target = existingCategories.stream()
+                .filter(c -> c.getName().equalsIgnoreCase(name))
+                .filter(c -> c.getStatus() == CategoryStatus.INACTIVE)
+                .findFirst()
+                .orElse(null);
+
+        if (target == null) {
+            target = new Category();
+            target.setUser(user);
+        }
+
+        target.setName(name);
+        target.setCategory(category.getCategory());
+        target.setColorCode(category.getColorCode());
+        target.setIcon(category.getIcon());
+        target.setStatus(CategoryStatus.ACTIVE);
+
+        return categoryRepository.save(target);
     }
 
-    // UPDATE CATEGORY
-    //
-    // Own category:
-    // Update the existing user-owned category.
-    //
-    // Global category:
-    // Create or update a personal copy for the authenticated user.
+    // UPDATE: Update owned category or create a personal copy of a global one.
     @Override
     public Category update(Long id, Category incoming) {
-
-        if (incoming == null) {
-            throw new IllegalArgumentException(
-                    "Category data is required");
-        }
 
         String email = getCurrentUserEmail();
         User user = getCurrentUser(email);
 
         validateName(incoming.getName());
 
-        String newName = incoming.getName().trim();
-
         Category existing = categoryRepository
                 .findByIdAndUser_Email(id, email)
                 .orElse(null);
 
-        boolean isGlobalCategory = false;
+        boolean globalCategory = false;
 
         if (existing == null) {
-
             existing = categoryRepository.findByIdAndUserIsNull(id)
                     .orElseThrow(() ->
-                            new ResourceNotFoundException(
-                                    "Category not found"));
+                            new ResourceNotFoundException("Category not found"));
 
-            isGlobalCategory = true;
+            globalCategory = true;
         }
 
-        String previousUserCategoryName = existing.getName();
+        if (existing.getStatus() != CategoryStatus.ACTIVE) {
+            throw new ResourceNotFoundException("Category not found");
+        }
+
+        String oldName = existing.getName();
+        String newName = incoming.getName().trim();
 
         Category target = existing;
 
-        // Never modify a shared global category directly.
-        if (isGlobalCategory) {
+        if (globalCategory) {
 
             Long sourceId = existing.getId();
 
             List<Category> copies =
                     categoryRepository.findByUser_EmailAndSourceCategoryId(
-                            email,
-                            sourceId
-                    );
+                            email, sourceId);
 
-            if (!copies.isEmpty()) {
+            target = copies.stream()
+                    .filter(c -> c.getStatus() == CategoryStatus.ACTIVE)
+                    .findFirst()
+                    .orElse(null);
 
-                target = copies.get(0);
+            if (target == null) {
+                target = copies.stream()
+                        .filter(c -> c.getStatus() == CategoryStatus.INACTIVE)
+                        .findFirst()
+                        .orElse(null);
+            }
 
-            } else {
-
+            if (target == null) {
                 target = new Category();
-
                 target.setUser(user);
                 target.setSourceCategoryId(sourceId);
-                target.setName(existing.getName());
-                target.setCategory(existing.getCategory());
-                target.setColorCode(existing.getColorCode());
-                target.setIcon(existing.getIcon());
-                target.setStatus(CategoryStatus.ACTIVE);
             }
         }
 
-        // Ignore the current category's own ID.
-        // Other ACTIVE categories with the same name are rejected.
-        validateDuplicateName(
-                newName,
-                email,
-                target.getId()
-        );
+        validateActiveDuplicate(newName, email, target.getId());
+
+        String previousName = target.getName() != null
+                ? target.getName()
+                : oldName;
 
         target.setName(newName);
 
@@ -279,96 +265,69 @@ public class CategoryServiceImpl implements CategoryService {
             target.setIcon(incoming.getIcon());
         }
 
-        // Editing an inactive category reactivates it.
-        target.setStatus(
-                incoming.getStatus() != null
-                        ? incoming.getStatus()
-                        : CategoryStatus.ACTIVE
-        );
+        if (incoming.getStatus() != null) {
+            target.setStatus(incoming.getStatus());
+        } else {
+            target.setStatus(CategoryStatus.ACTIVE);
+        }
 
         Category saved = categoryRepository.save(target);
 
-        // Update only this user's transactions and budgets
-        // when an existing personal category is renamed.
-        if (!isGlobalCategory
-                && !previousUserCategoryName.equalsIgnoreCase(newName)) {
+        // Keep the user's transaction and budget category names synchronized.
+        transactionRepository.updateCategoryNameForUser(
+                email, previousName, newName);
 
-            transactionRepository.updateCategoryNameForUser(
-                    email,
-                    previousUserCategoryName,
-                    newName
-            );
-
-            budgetRepository.updateCategoryNameForUser(
-                    email,
-                    previousUserCategoryName,
-                    newName
-            );
-        }
+        budgetRepository.updateCategoryNameForUser(
+                email, previousName, newName);
 
         return saved;
     }
 
-    // DELETE CATEGORY
-    //
-    // User-owned category:
-    // Mark inactive instead of physically deleting it.
-    //
-    // Global category:
-    // Create or update an inactive personal copy to hide it
-    // only for the authenticated user.
+    // DELETE: Soft-delete only the user's category.
     @Override
     public void deleteById(Long id) {
 
         String email = getCurrentUserEmail();
-        User user = getCurrentUser(email);
 
-        // First check for a user-owned category.
         Category existing = categoryRepository
                 .findByIdAndUser_Email(id, email)
                 .orElse(null);
 
-        if (existing != null) {
+        if (existing == null) {
 
-            existing.setStatus(CategoryStatus.INACTIVE);
-            categoryRepository.save(existing);
-            return;
+            Category global = categoryRepository.findByIdAndUserIsNull(id)
+                    .orElseThrow(() ->
+                            new ResourceNotFoundException("Category not found"));
+
+            User user = getCurrentUser(email);
+
+            List<Category> copies =
+                    categoryRepository.findByUser_EmailAndSourceCategoryId(
+                            email, global.getId());
+
+            existing = copies.stream()
+                    .filter(c -> c.getStatus() == CategoryStatus.ACTIVE)
+                    .findFirst()
+                    .orElse(null);
+
+            if (existing == null) {
+                if (copies.stream().anyMatch(
+                        c -> c.getStatus() == CategoryStatus.INACTIVE)) {
+                    throw new IllegalArgumentException(
+                            "Category is already deleted");
+                }
+
+                existing = new Category();
+                existing.setUser(user);
+                existing.setSourceCategoryId(global.getId());
+                existing.setName(global.getName());
+                existing.setCategory(global.getCategory());
+                existing.setColorCode(global.getColorCode());
+                existing.setIcon(global.getIcon());
+            }
         }
 
-        // Otherwise, check for a global category.
-        Category globalCategory = categoryRepository
-                .findByIdAndUserIsNull(id)
-                .orElseThrow(() ->
-                        new ResourceNotFoundException("Category not found"));
-
-        // Find the user's existing personal copy, if any.
-        List<Category> copies =
-                categoryRepository.findByUser_EmailAndSourceCategoryId(
-                        email,
-                        globalCategory.getId()
-                );
-
-        if (!copies.isEmpty()) {
-
-            Category personalCopy = copies.get(0);
-            personalCopy.setStatus(CategoryStatus.INACTIVE);
-
-            categoryRepository.save(personalCopy);
-
-        } else {
-
-            // Create an inactive personal copy to hide the global category.
-            Category hiddenCategory = new Category();
-
-            hiddenCategory.setUser(user);
-            hiddenCategory.setSourceCategoryId(globalCategory.getId());
-            hiddenCategory.setName(globalCategory.getName());
-            hiddenCategory.setCategory(globalCategory.getCategory());
-            hiddenCategory.setColorCode(globalCategory.getColorCode());
-            hiddenCategory.setIcon(globalCategory.getIcon());
-            hiddenCategory.setStatus(CategoryStatus.INACTIVE);
-
-            categoryRepository.save(hiddenCategory);
-        }
+        existing.setStatus(CategoryStatus.INACTIVE);
+        categoryRepository.save(existing);
     }
 }
